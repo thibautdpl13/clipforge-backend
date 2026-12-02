@@ -48,7 +48,6 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7       # 7 days valid access token
 MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024          # Strict 250MB upload cap
 MAX_STORED_RENDER_BYTES = 10 * 1024 * 1024       # Cap DB history blob size at 10MB to protect RAM
 CLIP_DURATION_SECONDS = 45.0
-SUBPROCESS_TIMEOUT_SECONDS = 110
 ALLOWED_VIDEO_MIME_TYPES: Set[str] = {
     "video/mp4",
     "video/quicktime",
@@ -70,7 +69,7 @@ limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(
     title="ClipForge AI Production Backend",
     description="Automated video clipping, JWT authentication, rate limiting, and compliance backend engine.",
-    version="10.9.6",
+    version="10.9.7",
     docs_url=None if os.getenv("ENVIRONMENT") == "production" else "/docs",
     redoc_url=None
 )
@@ -367,7 +366,7 @@ def health_check():
     return {
         "status": "online",
         "service": "ClipForge AI Backend",
-        "version": "10.9.6",
+        "version": "10.9.7",
         "model": MODEL_SIZE,
         "font": ensure_heavy_font(),
         "database": db_status,
@@ -749,7 +748,7 @@ async def upload_and_clip_endpoint(
                 "format=duration", "-of",
                 "default=noprint_wrappers=1:nokey=1", input_video_path
             ]
-            res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+            res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if res.returncode == 0 and res.stdout.strip():
                 duration = float(res.stdout.strip())
         except Exception:
@@ -770,7 +769,7 @@ async def upload_and_clip_endpoint(
                 "-c", "copy",
                 slice_video_path
             ]
-            res = subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+            res = subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if res.returncode != 0 or not os.path.exists(slice_video_path) or os.path.getsize(slice_video_path) == 0:
                 slice_cmd = [
                     "ffmpeg", "-y",
@@ -779,7 +778,7 @@ async def upload_and_clip_endpoint(
                     "-t", str(clip_duration),
                     slice_video_path
                 ]
-                subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+                subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Video slicing failed: {str(e)}")
 
@@ -789,7 +788,7 @@ async def upload_and_clip_endpoint(
                 "ffmpeg", "-y", "-i", slice_video_path,
                 "-ar", "16000", "-ac", "1", audio_wav_path
             ]
-            subprocess.run(extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+            subprocess.run(extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Audio extraction failed: {str(e)}")
 
@@ -909,7 +908,7 @@ async def upload_and_clip_endpoint(
             output_path
         ]
 
-        ff_res = subprocess.run(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=SUBPROCESS_TIMEOUT_SECONDS)
+        ff_res = subprocess.run(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if ff_res.returncode != 0 or not os.path.exists(output_path):
             ff_err = ff_res.stderr.decode("utf-8", errors="ignore")
             raise HTTPException(status_code=500, detail=f"FFmpeg rendering failed: {ff_err[-300:]}")
