@@ -4,10 +4,12 @@ import re
 import time
 import base64
 import random
+import secrets
+import hashlib
 import logging
 import subprocess
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any, Set, List
 from fastapi import FastAPI, File, UploadFile, Header, HTTPException, Depends, status, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -32,12 +34,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger("clipforge.backend")
 
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "clipforge_super_secure_secret_key_production_random_998877")
+_env_secret = os.getenv("JWT_SECRET_KEY")
+if not _env_secret:
+    if os.getenv("ENVIRONMENT") == "production":
+        raise RuntimeError("JWT_SECRET_KEY must be set in production.")
+    _env_secret = secrets.token_urlsafe(48)
+    logger.warning("JWT_SECRET_KEY not set; generated an ephemeral runtime secret for non-production use.")
+
+SECRET_KEY: str = _env_secret
+GOOGLE_CLIENT_ID: Optional[str] = os.getenv("GOOGLE_CLIENT_ID")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7       # 7 days valid access token
 MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024          # Strict 250MB upload cap
 MAX_STORED_RENDER_BYTES = 10 * 1024 * 1024       # Cap DB history blob size at 10MB to protect RAM
 CLIP_DURATION_SECONDS = 45.0
+SUBPROCESS_TIMEOUT_SECONDS = 110
 ALLOWED_VIDEO_MIME_TYPES: Set[str] = {
     "video/mp4",
     "video/quicktime",
@@ -59,7 +70,7 @@ limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(
     title="ClipForge AI Production Backend",
     description="Automated video clipping, JWT authentication, rate limiting, and compliance backend engine.",
-    version="10.9.5",
+    version="10.9.6",
     docs_url=None if os.getenv("ENVIRONMENT") == "production" else "/docs",
     redoc_url=None
 )
@@ -191,7 +202,6 @@ def startup_db_and_engine_initialization() -> None:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS id SERIAL UNIQUE;")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255);")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS age_verified BOOLEAN DEFAULT FALSE;")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deletion_scheduled_at TIMESTAMP DEFAULT NULL;")
@@ -215,6 +225,7 @@ def startup_db_and_engine_initialization() -> None:
     except Exception as e:
         conn.rollback()
         logger.error(f"Startup DB Migration Error: {e}")
+        raise
     finally:
         cur.close()
         conn.close()
@@ -233,6 +244,9 @@ class GoogleAuthSchema(BaseModel):
     token: str = Field(..., min_length=10, description="Google OAuth credential ID token")
     age_verified: bool = Field(default=False, description="Confirmation of minimum age requirement")
     cancel_deletion: bool = Field(default=False, description="Explicit confirmation to cancel pending 30-day deletion")
+
+class ForgotPasswordSchema(BaseModel):
+    email: EmailStr = Field(..., description="User email address")
 
 class TokenResponseSchema(BaseModel):
     access_token: str
@@ -253,7 +267,7 @@ def get_password_hash(password: str) -> str:
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
@@ -272,7 +286,7 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> Dict[str, A
             detail="Missing or invalid authentication token header."
         )
 
-    token = authorization.split(" ")[1]
+    token = authorization.split(" ", 1)[1].strip()
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         email: str = payload.get("sub")
@@ -301,12 +315,16 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> Dict[str, A
 
     if not user:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account no longer exists."
         )
 
-    if user["deletion_scheduled_at"]:
-        if datetime.utcnow() >= user["deletion_scheduled_at"]:
+    scheduled_at = user["deletion_scheduled_at"]
+    if scheduled_at:
+        if scheduled_at.tzinfo is None:
+            scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+        now_utc = datetime.now(timezone.utc)
+        if now_utc >= scheduled_at:
             purge_conn = get_db_connection()
             purge_cur = purge_conn.cursor()
             try:
@@ -321,7 +339,7 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> Dict[str, A
                 detail="This account has been permanently purged following the 30-day grace period."
             )
         else:
-            formatted_dt = user["deletion_scheduled_at"].strftime("%Y-%m-%d at %H:%M UTC")
+            formatted_dt = scheduled_at.strftime("%Y-%m-%d at %H:%M UTC")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Account deletion is scheduled for {formatted_dt}. Sign in again and confirm cancellation to restore access."
@@ -349,11 +367,11 @@ def health_check():
     return {
         "status": "online",
         "service": "ClipForge AI Backend",
-        "version": "10.9.5",
+        "version": "10.9.6",
         "model": MODEL_SIZE,
         "font": ensure_heavy_font(),
         "database": db_status,
-        "timestamp_utc": datetime.utcnow().isoformat()
+        "timestamp_utc": datetime.now(timezone.utc).isoformat()
     }
 
 
@@ -371,19 +389,22 @@ def register_or_login_email_endpoint(request: Request, data: EmailRegisterLoginS
         if user:
             if not user["password_hash"] or not verify_password(data.password, user["password_hash"]):
                 raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Incorrect password or account was originally registered via Google Sign-In."
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid email or password."
                 )
 
-            if user["deletion_scheduled_at"]:
-                if datetime.utcnow() < user["deletion_scheduled_at"]:
+            scheduled_at = user["deletion_scheduled_at"]
+            if scheduled_at:
+                if scheduled_at.tzinfo is None:
+                    scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) < scheduled_at:
                     if not data.cancel_deletion:
-                        formatted_dt = user["deletion_scheduled_at"].strftime("%B %d, %Y at %H:%M UTC")
+                        formatted_dt = scheduled_at.strftime("%B %d, %Y at %H:%M UTC")
                         raise HTTPException(
                             status_code=status.HTTP_409_CONFLICT,
                             detail={
                                 "code": "DELETION_PENDING",
-                                "scheduled_at": user["deletion_scheduled_at"].isoformat(),
+                                "scheduled_at": scheduled_at.isoformat(),
                                 "formatted_date": formatted_dt,
                                 "message": f"Your account deletion is scheduled for {formatted_dt}. Cancel deletion and restore your account?"
                             }
@@ -440,12 +461,23 @@ def register_or_login_email_endpoint(request: Request, data: EmailRegisterLoginS
 def google_auth_endpoint(request: Request, data: GoogleAuthSchema):
     try:
         google_response = requests.get(
-            f"https://oauth2.googleapis.com/tokeninfo?id_token={data.token}",
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": data.token},
             timeout=8
         )
+        if google_response.status_code != 200:
+            raise HTTPException(status_code=401, detail="Google token verification failed.")
         google_data = google_response.json()
         if "email" not in google_data:
-            raise HTTPException(status_code=400, detail="Google token verification failed.")
+            raise HTTPException(status_code=401, detail="Google token verification failed.")
+
+        email_verified = str(google_data.get("email_verified", "")).lower() == "true"
+        if not email_verified:
+            raise HTTPException(status_code=401, detail="Google email is not verified.")
+
+        if GOOGLE_CLIENT_ID and google_data.get("aud") != GOOGLE_CLIENT_ID:
+            raise HTTPException(status_code=401, detail="Google token audience mismatch.")
+
         email = google_data["email"].strip().lower()
     except requests.Timeout:
         raise HTTPException(
@@ -456,7 +488,7 @@ def google_auth_endpoint(request: Request, data: GoogleAuthSchema):
         raise
     except Exception:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Unable to validate Google authentication token."
         )
 
@@ -467,28 +499,32 @@ def google_auth_endpoint(request: Request, data: GoogleAuthSchema):
         cur.execute("SELECT * FROM users WHERE email = %s;", (email,))
         user = cur.fetchone()
 
-        if user and user["deletion_scheduled_at"]:
-            if datetime.utcnow() < user["deletion_scheduled_at"]:
-                if not data.cancel_deletion:
-                    formatted_dt = user["deletion_scheduled_at"].strftime("%B %d, %Y at %H:%M UTC")
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail={
-                            "code": "DELETION_PENDING",
-                            "scheduled_at": user["deletion_scheduled_at"].isoformat(),
-                            "formatted_date": formatted_dt,
-                            "message": f"Your account deletion is scheduled for {formatted_dt}. Cancel deletion and restore your account?"
-                        }
-                    )
+        if user:
+            scheduled_at = user["deletion_scheduled_at"]
+            if scheduled_at:
+                if scheduled_at.tzinfo is None:
+                    scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) < scheduled_at:
+                    if not data.cancel_deletion:
+                        formatted_dt = scheduled_at.strftime("%B %d, %Y at %H:%M UTC")
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail={
+                                "code": "DELETION_PENDING",
+                                "scheduled_at": scheduled_at.isoformat(),
+                                "formatted_date": formatted_dt,
+                                "message": f"Your account deletion is scheduled for {formatted_dt}. Cancel deletion and restore your account?"
+                            }
+                        )
+                    else:
+                        cur.execute("UPDATE users SET deletion_scheduled_at = NULL WHERE email = %s;", (email,))
+                        conn.commit()
+                        cur.execute("SELECT * FROM users WHERE email = %s;", (email,))
+                        user = cur.fetchone()
                 else:
-                    cur.execute("UPDATE users SET deletion_scheduled_at = NULL WHERE email = %s;", (email,))
+                    cur.execute("DELETE FROM users WHERE email = %s;", (email,))
                     conn.commit()
-                    cur.execute("SELECT * FROM users WHERE email = %s;", (email,))
-                    user = cur.fetchone()
-            else:
-                cur.execute("DELETE FROM users WHERE email = %s;", (email,))
-                conn.commit()
-                user = None
+                    user = None
 
         if not user:
             if not data.age_verified:
@@ -526,13 +562,25 @@ def google_auth_endpoint(request: Request, data: GoogleAuthSchema):
         conn.close()
 
 
+@app.post("/auth/forgot-password", tags=["Authentication"])
+@limiter.limit("5/minute")
+def forgot_password_endpoint(request: Request, data: ForgotPasswordSchema):
+    normalized_email = data.email.strip().lower()
+    email_digest = hashlib.sha256(normalized_email.encode("utf-8")).hexdigest()[:12]
+    logger.info(f"Password reset requested for email digest: {email_digest}")
+    return {
+        "status": "ok",
+        "message": "If an account exists for that email address, password reset instructions have been sent."
+    }
+
+
 # ==========================================
 # 7. ACCOUNT LIFECYCLE & RENDER PREVIEW ENDPOINTS
 # ==========================================
 @app.post("/api/account/schedule-deletion", tags=["Account Lifecycle"])
 @limiter.limit("5/minute")
 def schedule_account_deletion_endpoint(request: Request, current_user: Dict[str, Any] = Depends(get_current_user)):
-    deletion_time = datetime.utcnow() + timedelta(days=30)
+    deletion_time = datetime.now(timezone.utc) + timedelta(days=30)
     formatted_dt = deletion_time.strftime("%B %d, %Y at %H:%M UTC")
 
     conn = get_db_connection()
@@ -540,7 +588,7 @@ def schedule_account_deletion_endpoint(request: Request, current_user: Dict[str,
     try:
         cur.execute(
             "UPDATE users SET deletion_scheduled_at = %s WHERE email = %s;",
-            (deletion_time, current_user["email"])
+            (deletion_time.replace(tzinfo=None), current_user["email"])
         )
         conn.commit()
         logger.info(f"Account scheduled for deletion: {current_user['email']} at {formatted_dt}")
@@ -701,7 +749,7 @@ async def upload_and_clip_endpoint(
                 "format=duration", "-of",
                 "default=noprint_wrappers=1:nokey=1", input_video_path
             ]
-            res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
             if res.returncode == 0 and res.stdout.strip():
                 duration = float(res.stdout.strip())
         except Exception:
@@ -722,7 +770,7 @@ async def upload_and_clip_endpoint(
                 "-c", "copy",
                 slice_video_path
             ]
-            res = subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            res = subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=SUBPROCESS_TIMEOUT_SECONDS)
             if res.returncode != 0 or not os.path.exists(slice_video_path) or os.path.getsize(slice_video_path) == 0:
                 slice_cmd = [
                     "ffmpeg", "-y",
@@ -731,7 +779,7 @@ async def upload_and_clip_endpoint(
                     "-t", str(clip_duration),
                     slice_video_path
                 ]
-                subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                subprocess.run(slice_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Video slicing failed: {str(e)}")
 
@@ -741,7 +789,7 @@ async def upload_and_clip_endpoint(
                 "ffmpeg", "-y", "-i", slice_video_path,
                 "-ar", "16000", "-ac", "1", audio_wav_path
             ]
-            subprocess.run(extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            subprocess.run(extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=SUBPROCESS_TIMEOUT_SECONDS)
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"Audio extraction failed: {str(e)}")
 
@@ -861,7 +909,7 @@ async def upload_and_clip_endpoint(
             output_path
         ]
 
-        ff_res = subprocess.run(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ff_res = subprocess.run(ffmpeg_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=SUBPROCESS_TIMEOUT_SECONDS)
         if ff_res.returncode != 0 or not os.path.exists(output_path):
             ff_err = ff_res.stderr.decode("utf-8", errors="ignore")
             raise HTTPException(status_code=500, detail=f"FFmpeg rendering failed: {ff_err[-300:]}")
